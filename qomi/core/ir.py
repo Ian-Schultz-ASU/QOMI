@@ -1,9 +1,9 @@
 """Canonical Intermediate Representation (IR) and symbol projection.
 
-A plan/program in QOMI is an immutable tree of ``Node`` objects using canonical
-internal operator IDs (e.g. ``"op_0"``). ``SymbolMap`` projects those internal
-IDs onto any display vocabulary (agnostic names, random glyphs, or real SQL
-operator names) without altering the underlying tree or its content hash.
+Every query plan in QOMI is an immutable tree of ``Node`` objects using
+canonical internal operator IDs (e.g. ``"op_0"``). ``SymbolMap`` translates
+those internal IDs into display names (domain-agnostic labels, random glyphs,
+or real database operator names) without changing the tree or its hash.
 """
 
 from __future__ import annotations
@@ -14,147 +14,183 @@ import json
 import random
 from typing import Any, Mapping, Sequence
 
+# Allowed primitive value types for node attributes (JSON-safe and hashable).
 Scalar = int | float | bool | str
-Path = tuple[int, ...]
 
-# Glyphs chosen to avoid colliding with pretty-print punctuation: ( ) [ ] = ,
+# Address of a node inside a single plan tree, e.g. (0, 1) = child 0, then child 1.
+# Empty tuple () means the root of the tree.
+TreePath = tuple[int, ...]
+
+# Non-alphanumeric glyphs that never collide with format_tree() syntax: ( ) [ ] = ,
 _GLYPH_ALPHABET = "!@#$%^&*~?+<>|"
 
 
 @dataclass(frozen=True)
 class SymbolMap:
-    """Read-only display mapping from canonical IDs to presentation names."""
+    """Display mapping from internal IDs to presentation names."""
 
-    ops: dict[str, str] = field(default_factory=dict)
+    operators: dict[str, str] = field(default_factory=dict)
     rules: dict[str, str] = field(default_factory=dict)
 
-    def op_name(self, canonical: str) -> str:
-        return self.ops.get(canonical, canonical)
+    def operator_name(self, canonical_id: str) -> str:
+        """Return the display name for an operator ID (or the raw ID if unmapped)."""
+        return self.operators.get(canonical_id, canonical_id)
 
-    def rule_name(self, canonical: str) -> str:
-        return self.rules.get(canonical, canonical)
+    def rule_name(self, canonical_id: str) -> str:
+        """Return the display name for a rule ID (or the raw ID if unmapped)."""
+        return self.rules.get(canonical_id, canonical_id)
 
     @classmethod
     def identity(cls) -> SymbolMap:
+        """Return a passthrough map that keeps all internal IDs unchanged."""
         return cls()
 
     @classmethod
-    def agnostic(
+    def domain_agnostic(
         cls,
-        op_ids: Sequence[str],
+        operator_ids: Sequence[str],
         rule_ids: Sequence[str] = (),
     ) -> SymbolMap:
-        """Map IDs to neutral English-like labels (OP_0, RULE_0, ...)."""
-        return cls(
-            ops={op_id: f"OP_{i}" for i, op_id in enumerate(op_ids)},
-            rules={rule_id: f"RULE_{i}" for i, rule_id in enumerate(rule_ids)},
-        )
+        """Map IDs to neutral, domain-free English labels (OP_0, RULE_0, ...)."""
+        operator_mapping = {
+            operator_id: f"OP_{index}"
+            for index, operator_id in enumerate(operator_ids)
+        }
+        rule_mapping = {
+            rule_id: f"RULE_{index}"
+            for index, rule_id in enumerate(rule_ids)
+        }
+        return cls(operators=operator_mapping, rules=rule_mapping)
 
     @classmethod
     def random_glyphs(
         cls,
-        op_ids: Sequence[str],
+        operator_ids: Sequence[str],
         rule_ids: Sequence[str] = (),
         *,
         seed: int,
         length: int = 4,
     ) -> SymbolMap:
-        """Map IDs to deterministic, unique non-English symbol strings."""
-        rng = random.Random(seed)
-        used: set[str] = set()
+        """Map IDs to deterministic, unique non-English symbol tokens."""
+        random_generator = random.Random(seed)
+        used_tokens: set[str] = set()
 
-        def next_token() -> str:
+        def next_unique_token() -> str:
             while True:
-                token = "".join(rng.choices(_GLYPH_ALPHABET, k=length))
-                if token not in used:
-                    used.add(token)
+                token = "".join(random_generator.choices(_GLYPH_ALPHABET, k=length))
+                if token not in used_tokens:
+                    used_tokens.add(token)
                     return token
 
-        return cls(
-            ops={op_id: next_token() for op_id in op_ids},
-            rules={rule_id: next_token() for rule_id in rule_ids},
-        )
+        operator_mapping = {
+            operator_id: next_unique_token() for operator_id in operator_ids
+        }
+        rule_mapping = {
+            rule_id: next_unique_token() for rule_id in rule_ids
+        }
+        return cls(operators=operator_mapping, rules=rule_mapping)
 
 
 @dataclass(frozen=True)
 class Node:
     """Immutable, hashable tree node representing a plan or subplan."""
 
-    op: str
+    operator: str
     children: tuple[Node, ...] = ()
-    attrs: tuple[tuple[str, Scalar], ...] = ()
+    # Stored as sorted (key, value) pairs so Node is immutable and hashable.
+    attributes: tuple[tuple[str, Scalar], ...] = ()
 
     @classmethod
-    def make(
+    def create(
         cls,
-        op: str,
+        operator: str,
         children: Sequence[Node] = (),
-        attrs: Mapping[str, Scalar] | None = None,
+        attributes: Mapping[str, Scalar] | None = None,
     ) -> Node:
-        """Ergonomic constructor that normalizes children and sorts attrs."""
-        sorted_attrs = tuple(sorted(attrs.items())) if attrs else ()
-        return cls(op=op, children=tuple(children), attrs=sorted_attrs)
+        """Build a Node from a plain list of children and a dict of attributes."""
+        sorted_attributes = tuple(sorted(attributes.items())) if attributes else ()
+        return cls(
+            operator=operator,
+            children=tuple(children),
+            attributes=sorted_attributes,
+        )
 
-    def attr(self, key: str, default: Scalar | None = None) -> Scalar | None:
-        """Look up an attribute value by key."""
-        for k, v in self.attrs:
-            if k == key:
-                return v
+    def get_attribute(self, key: str, default: Scalar | None = None) -> Scalar | None:
+        """Look up an attribute value by key, returning default if absent."""
+        for attr_key, attr_value in self.attributes:
+            if attr_key == key:
+                return attr_value
         return default
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to a canonical JSON-compatible dictionary."""
+        """Serialize this tree to a plain JSON-compatible dictionary."""
         return {
-            "op": self.op,
-            "attrs": dict(self.attrs),
+            "operator": self.operator,
+            "attributes": dict(self.attributes),
             "children": [child.to_dict() for child in self.children],
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Node:
-        """Deserialize from the canonical dictionary format."""
-        return cls.make(
-            op=data["op"],
-            children=[cls.from_dict(c) for c in data.get("children", ())],
-            attrs=data.get("attrs"),
+        """Rebuild a Node tree from the dictionary produced by to_dict()."""
+        child_nodes = [
+            cls.from_dict(child_data) for child_data in data.get("children", ())
+        ]
+        return cls.create(
+            operator=data["operator"],
+            children=child_nodes,
+            attributes=data.get("attributes"),
         )
 
     def canonical_json(self) -> str:
-        """Deterministic compact JSON string for hashing and storage."""
+        """Return a deterministic compact JSON string for hashing and storage."""
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
-    def state_id(self) -> str:
-        """Content-addressed SHA-256 hex digest of this tree."""
-        return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()
+    def content_hash(self) -> str:
+        """Return the SHA-256 hex digest of this tree's canonical JSON."""
+        encoded = self.canonical_json().encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
-    def subtree_at(self, path: Path) -> Node:
-        """Return the descendant node at a child-index path like (0, 1)."""
-        node = self
-        for idx in path:
-            node = node.children[idx]
-        return node
+    def subtree_at(self, tree_path: TreePath) -> Node:
+        """Return the descendant node located at tree_path (e.g. (0, 1))."""
+        current = self
+        for child_index in tree_path:
+            current = current.children[child_index]
+        return current
 
-    def replace_at(self, path: Path, replacement: Node) -> Node:
-        """Return a new tree with the node at ``path`` replaced."""
-        if not path:
+    def replace_at(self, tree_path: TreePath, replacement: Node) -> Node:
+        """Return a brand-new tree with the node at tree_path swapped out."""
+        if not tree_path:
             return replacement
-        idx, rest = path[0], path[1:]
-        new_children = list(self.children)
-        new_children[idx] = self.children[idx].replace_at(rest, replacement)
-        return Node(op=self.op, children=tuple(new_children), attrs=self.attrs)
 
-    def pretty(self, symbols: SymbolMap | None = None) -> str:
-        """Render a compact, human-readable string using an optional SymbolMap."""
-        name = symbols.op_name(self.op) if symbols else self.op
-        attr_str = ""
-        if self.attrs:
-            pairs = ", ".join(f"{k}={v}" for k, v in self.attrs)
-            attr_str = f"[{pairs}]"
+        # Recursively rebuild only the nodes along tree_path; original tree is untouched.
+        first_index = tree_path[0]
+        remaining_path = tree_path[1:]
+        updated_children = list(self.children)
+        updated_children[first_index] = self.children[first_index].replace_at(
+            remaining_path, replacement
+        )
+        return Node(
+            operator=self.operator,
+            children=tuple(updated_children),
+            attributes=self.attributes,
+        )
+
+    def format_tree(self, symbols: SymbolMap | None = None) -> str:
+        """Format this tree as a compact readable string using an optional SymbolMap."""
+        display_name = symbols.operator_name(self.operator) if symbols else self.operator
+
+        attribute_text = ""
+        if self.attributes:
+            formatted_pairs = ", ".join(
+                f"{key}={value}" for key, value in self.attributes
+            )
+            attribute_text = f"[{formatted_pairs}]"
+
         if not self.children:
-            return f"{name}{attr_str}"
-        child_str = ", ".join(c.pretty(symbols) for c in self.children)
-        return f"{name}{attr_str}({child_str})"
+            return f"{display_name}{attribute_text}"
 
-
-# A search-space State is simply the root Node of a plan tree.
-State = Node
+        children_text = ", ".join(
+            child.format_tree(symbols) for child in self.children
+        )
+        return f"{display_name}{attribute_text}({children_text})"
