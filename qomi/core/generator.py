@@ -38,8 +38,8 @@ def generate_space_breadth_first(
     depths: dict[Node, int] = {}
     transitions: list[Transition] = []
 
-    # Queue holds (plan, steps_from_seed) pairs for breadth-first generation.
-    queue: deque[tuple[Node, int]] = deque()
+    # Queue holds discovered plans waiting to be expanded (FIFO order).
+    queue: deque[Node] = deque()
     start_time = time.monotonic()
     expanded_count = 0
 
@@ -49,10 +49,11 @@ def generate_space_breadth_first(
             continue
         costs[seed_plan] = cost_function(seed_plan)
         depths[seed_plan] = 0
-        queue.append((seed_plan, 0))
+        queue.append(seed_plan)
 
     while queue:
-        current_plan, current_depth = queue.popleft()
+        current_plan = queue.popleft()
+        current_depth = depths[current_plan]
         expanded_count += 1
 
         # Try every rule on current_plan to find all outgoing transitions.
@@ -64,7 +65,7 @@ def generate_space_breadth_first(
                 if destination not in costs:
                     costs[destination] = cost_function(destination)
                     depths[destination] = current_depth + 1
-                    queue.append((destination, current_depth + 1))
+                    queue.append(destination)
 
                 # Record edges to both new and already-seen plans (keeps cycles/diamonds).
                 transitions.append(transition)
